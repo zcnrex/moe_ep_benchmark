@@ -335,6 +335,57 @@ def _prestage_inputs(cfg, rank, world, device, problem):
 # --------------------------------------------------------------------------
 # Worker
 # --------------------------------------------------------------------------
+_TIMING_BLURB = {
+    "kernel": "tester-parity bare kernel launch",
+    "e2e_pipelined": "full FI forward, back-to-back enqueued",
+    "e2e": "full FI forward, barrier-cold",
+}
+
+CSV_HEADER = (
+    "path,algo,comm_backend,compute_kernel,activation,quant_timed,weight_dtype,"
+    "input_dtype,act_compute_dtype,tokens_per_rank,gpus,num_experts,"
+    "top_k,hidden,inter,e2e_us_p50,e2e_us_min,e2e_us_max,tok_s"
+)
+
+
+def _report(cfg, world, timing_mode, us, us_min, us_max,
+            compute_kernel, weight_dtype, act_compute_dtype,
+            comm_backend="fused_symm_mega", input_dtype="bfloat16"):
+    """Single reporting path for every mega backend -- one summary format, one CSV schema."""
+    tok_s = cfg.tokens_per_rank * world / (us * 1e-6)
+    row = (
+        f"mega,mega,{comm_backend},{compute_kernel},{cfg.activation},no,"
+        f"{weight_dtype},{input_dtype},{act_compute_dtype},"
+        f"{cfg.tokens_per_rank},{world},{cfg.num_experts},{cfg.top_k},"
+        f"{cfg.hidden},{cfg.intermediate},"
+        f"{us:.1f},{us_min:.1f},{us_max:.1f},{tok_s:.1f}"
+    )
+    print(
+        "\n=== MoE-EP (mega) result ===\n"
+        f"  mega backend     : {compute_kernel}\n"
+        f"  activation       : {cfg.activation} (clamp={cfg.gate_up_clamp})\n"
+        f"  staging          : excluded (pre-quantized once; timed = compute only)\n"
+        f"  weight prep      : excluded (preprocessed at layer init)\n"
+        f"  geometry         : {world} GPUs (DP={world}, EP={world}, TP=1), "
+        f"{cfg.num_experts} experts, top-{cfg.top_k}, hidden={cfg.hidden}, "
+        f"inter={cfg.intermediate}, {cfg.tokens_per_rank} tokens/rank\n"
+        f"  timing mode      : {timing_mode} ({_TIMING_BLURB[timing_mode]})\n"
+        f"  E2E latency (us) : p50={us:.1f}  min={us_min:.1f}  max={us_max:.1f}  "
+        f"({cfg.iters} iters, {cfg.warmup} warmup, CUDA-event timed)\n"
+        f"  throughput       : {tok_s:.1f} tok/s\n"
+        f"BENCH_CSV,{row}",
+        flush=True,
+    )
+    if cfg.out_csv:
+        write_header = (
+            not os.path.exists(cfg.out_csv) or os.path.getsize(cfg.out_csv) == 0
+        )
+        with open(cfg.out_csv, "a") as f:
+            if write_header:
+                f.write(CSV_HEADER + "\n")
+            f.write(row + "\n")
+
+
 def _worker_deep_gemm_nvfp4(pgi: ProcessGroupInfo, cfg: Cfg):
     """Direct DeepGEMM NVFP4xNVFP4 MegaMoE under the harness timing contract.
 
@@ -429,14 +480,12 @@ def _worker_deep_gemm_nvfp4(pgi: ProcessGroupInfo, cfg: Cfg):
             dist.barrier(); torch.cuda.synchronize(); a.record(); run(); b.record(); torch.cuda.synchronize(); samples.append(a.elapsed_time(b) * 1e3)
     us, lo, hi = median(samples), min(samples), max(samples); dist.barrier()
     if rank == 0:
-        header = "path,algo,comm_backend,compute_kernel,activation,quant_timed,weight_dtype,input_dtype,act_compute_dtype,tokens_per_rank,gpus,num_experts,top_k,hidden,inter,e2e_us_p50,e2e_us_min,e2e_us_max,tok_s"
-        row = f"mega,mega,fused_symm_mega,deep_gemm_nvfp4_mega,{cfg.activation},no,nvfp4_block16,nvfp4,nvfp4_block16,{m},{world},{cfg.num_experts},{cfg.top_k},{cfg.hidden},{cfg.intermediate},{us:.1f},{lo:.1f},{hi:.1f},{m * world / (us * 1e-6):.1f}"
-        print(f"BENCH_CSV,{row}", flush=True)
-        if cfg.out_csv:
-            new = not os.path.exists(cfg.out_csv) or os.path.getsize(cfg.out_csv) == 0
-            with open(cfg.out_csv, "a") as f:
-                if new: f.write(header + "\n")
-                f.write(row + "\n")
+        # `input_dtype` is the pre-staging source dtype, and staging is now shared with
+        # nvfp4_cutedsl, so both backends report the same thing.
+        _report(cfg, world, timing_mode, us, lo, hi,
+                compute_kernel="deep_gemm_nvfp4_mega",
+                weight_dtype="nvfp4_block16",
+                act_compute_dtype="nvfp4_block16")
     buf.destroy()
 
 
@@ -611,9 +660,6 @@ def _worker(pgi: ProcessGroupInfo, cfg: Cfg):
         dist.barrier()
 
         if rank == 0:
-            tokens_total = m * world
-            tok_s = tokens_total / (us * 1e-6) if us > 0 else float("nan")
-
             comm_backend = "fused_symm_mega"
             compute_kernel = cfg.mega_backend + (
                 _mega_variant_suffix()
@@ -631,51 +677,11 @@ def _worker(pgi: ProcessGroupInfo, cfg: Cfg):
                 weight_dtype = "nvfp4_block16"
                 act_compute_dtype = "nvfp4_block16"
 
-            header = (
-                "path,algo,comm_backend,compute_kernel,activation,quant_timed,weight_dtype,"
-                "input_dtype,act_compute_dtype,tokens_per_rank,gpus,num_experts,"
-                "top_k,hidden,inter,e2e_us_p50,e2e_us_min,e2e_us_max,tok_s"
-            )
-            row = (
-                f"mega,mega,{comm_backend},{compute_kernel},{cfg.activation},no,"
-                f"{weight_dtype},bfloat16,{act_compute_dtype},"
-                f"{cfg.tokens_per_rank},{world},{cfg.num_experts},{cfg.top_k},"
-                f"{cfg.hidden},{cfg.intermediate},"
-                f"{us:.1f},{us_min:.1f},{us_max:.1f},{tok_s:.1f}"
-            )
-
-            print(
-                "\n=== FlashInfer MoE-EP (mega) result ===\n"
-                f"  mega backend     : {compute_kernel}\n"
-                f"  staging          : excluded (pre-quantized once; timed = compute only)\n"
-                f"  weight prep      : excluded (preprocessed at layer init)\n"
-                f"  geometry         : {world} GPUs (DP={world}, EP={world}, TP=1), "
-                f"{cfg.num_experts} experts, top-{cfg.top_k}, hidden={cfg.hidden}, "
-                f"inter={cfg.intermediate}, {cfg.tokens_per_rank} tokens/rank\n"
-                f"  timing mode      : {timing_mode} "
-                + "("
-                + {
-                    "kernel": "tester-parity bare kernel launch",
-                    "e2e_pipelined": "full FI forward, back-to-back enqueued",
-                    "e2e": "full FI forward, barrier-cold",
-                }[timing_mode]
-                + ")\n"
-                f"  E2E latency (us) : p50={us:.1f}  min={us_min:.1f}  max={us_max:.1f}  "
-                f"({cfg.iters} iters, {cfg.warmup} warmup, CUDA-event timed)\n"
-                f"  throughput       : {tok_s:.1f} tok/s\n"
-                f"BENCH_CSV,{row}",
-                flush=True,
-            )
-
-            if cfg.out_csv:
-                write_header = (
-                    not os.path.exists(cfg.out_csv)
-                    or os.path.getsize(cfg.out_csv) == 0
-                )
-                with open(cfg.out_csv, "a") as f:
-                    if write_header:
-                        f.write(header + "\n")
-                    f.write(row + "\n")
+            _report(cfg, world, timing_mode, us, us_min, us_max,
+                    compute_kernel=compute_kernel,
+                    weight_dtype=weight_dtype,
+                    act_compute_dtype=act_compute_dtype,
+                    comm_backend=comm_backend)
     finally:
         if mega is not None:
             with contextlib.suppress(Exception):
