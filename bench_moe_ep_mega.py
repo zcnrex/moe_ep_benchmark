@@ -55,6 +55,7 @@ class Cfg:
     gate_up_clamp: float
     fast_math: bool
     mxfp8_kind: str  # mxfp8_e4m3 | mxfp8_e5m2
+    activation: str = "swiglu"  # swiglu | swigluoai (deep_gemm backends only)
     out_csv: str | None = None
 
 
@@ -335,9 +336,21 @@ def _prestage_inputs(cfg, rank, world, device, problem):
 # Worker
 # --------------------------------------------------------------------------
 def _worker_deep_gemm_nvfp4(pgi: ProcessGroupInfo, cfg: Cfg):
-    """Direct DeepGEMM NVFP4xNVFP4 MegaMoE under the harness timing contract."""
+    """Direct DeepGEMM NVFP4xNVFP4 MegaMoE under the harness timing contract.
+
+    Activations are staged through the *same* FlashInfer `nvfp4_cutedsl` path the
+    cutedsl backend is timed on (`_prestage_inputs`), so the two backends consume
+    byte-identical quantized input.  Only the weights are quantized per-backend --
+    each kernel needs its own weight layout, so that cannot be shared.
+    """
     import deep_gemm
     from deep_gemm.utils import align, pack_ue4m3_to_int, per_token_cast_to_nvfp4
+    from flashinfer.moe_ep import (
+        BootstrapConfig,
+        bootstrap_moe_ep_runtime,
+        ensure_moe_ep_cuda_device,
+    )
+    from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
     device, rank, world, m = pgi.device, pgi.rank, pgi.world_size, cfg.tokens_per_rank
     max_m, num_local = max(64, next_pow2(m)), cfg.num_experts // world
@@ -358,19 +371,45 @@ def _worker_deep_gemm_nvfp4(pgi: ProcessGroupInfo, cfg: Cfg):
     problem = make_problem(rank, num_tokens=m, num_local_experts=num_local,
                            num_experts=cfg.num_experts, top_k=cfg.top_k, hidden=cfg.hidden,
                            intermediate=cfg.intermediate, device=device)
-    x_q, x_sf = per_token_cast_to_nvfp4(problem.hidden_states, gran_k=16)
+
+    # The cutedsl staging kernels live behind the FI/NVSHMEM runtime, so bootstrap it
+    # even though the timed kernel below is DeepGEMM's.
+    fi_cfg = dataclasses.replace(cfg, mega_backend="nvfp4_cutedsl")
+    fi_bootstrap = BootstrapConfig(world_size=world, rank=rank, auto_bootstrap=False)
+    ensure_moe_ep_cuda_device(fi_bootstrap)
+    fi_kernel = create_mega_kernel(_build_megakernel_config(fi_cfg))
+    bootstrap_moe_ep_runtime(fi_bootstrap, fi_kernel.runtime_requirements(fi_bootstrap))
+    staged = _prestage_inputs(fi_cfg, rank, world, device, problem)
+    x_q, x_sf = staged["hidden_states"], staged["scales"]
+
+    if os.environ.get("MEGA_STAGE_CHECK", "0") != "0":
+        # Same activations through DeepGEMM's own quantizer: byte-identical means the
+        # apples-to-apples claim holds and either staging path may be used.
+        ref_q, ref_sf = per_token_cast_to_nvfp4(problem.hidden_states, gran_k=16)
+        a = x_q.reshape(-1).view(torch.uint8)
+        b = ref_q.reshape(-1).view(torch.uint8)
+        sa = x_sf.reshape(-1).view(torch.uint8)
+        sb = pack_ue4m3_to_int(ref_sf).reshape(-1).view(torch.uint8)
+        print(f"[stage-check r{rank}] x same_shape={a.shape == b.shape} "
+              f"match={(a == b).float().mean().item() if a.shape == b.shape else float('nan'):.4f} | "
+              f"sf {tuple(sa.shape)} vs {tuple(sb.shape)} "
+              f"match={(sa == sb).float().mean().item() if sa.shape == sb.shape else float('nan'):.4f}",
+              flush=True)
+
     w13_q, w13_sf = qweight(problem.w13_bf16)
     w2_q, w2_sf = qweight(problem.w2_bf16)
     l1 = (w13_q, tma_sf(w13_sf, 2 * cfg.intermediate, cfg.hidden))
     l2 = (w2_q, tma_sf(w2_sf, cfg.hidden, cfg.intermediate))
-    l1, l2 = deep_gemm.transform_weights_for_mega_moe(l1, l2, mma_type="nvfp4xnvfp4", activation="swiglu")
+    l1, l2 = deep_gemm.transform_weights_for_mega_moe(
+        l1, l2, mma_type="nvfp4xnvfp4", activation=cfg.activation)
     buf = deep_gemm.get_symm_buffer_for_mega_moe(dist.group.WORLD, cfg.num_experts, max_m, cfg.top_k,
-                                                  cfg.hidden, cfg.intermediate, mma_type="nvfp4xnvfp4", activation="swiglu")
-    buf.x[:m].copy_(x_q.view(buf.x.dtype)); buf.x_sf[:m].copy_(pack_ue4m3_to_int(x_sf))
-    buf.topk_idx[:m].copy_(problem.topk_ids); buf.topk_weights[:m].copy_(problem.topk_weights)
+                                                  cfg.hidden, cfg.intermediate, mma_type="nvfp4xnvfp4", activation=cfg.activation)
+    buf.x[:m].copy_(x_q.view(buf.x.dtype)); buf.x_sf[:m].copy_(x_sf.view(buf.x_sf.dtype))
+    buf.topk_idx[:m].copy_(staged["topk_ids"]); buf.topk_weights[:m].copy_(staged["topk_weights"])
     y = torch.empty(m, cfg.hidden, dtype=torch.bfloat16, device=device)
     def run():
-        deep_gemm.nvfp4_mega_moe(y, l1, l2, buf, activation="swiglu", activation_clamp=cfg.gate_up_clamp, fast_math=cfg.fast_math)
+        deep_gemm.nvfp4_mega_moe(y, l1, l2, buf, activation=cfg.activation,
+                                 activation_clamp=cfg.gate_up_clamp, fast_math=cfg.fast_math)
         return y
 
     timing_mode = os.environ.get("MEGA_TIMING", "e2e")
@@ -390,8 +429,8 @@ def _worker_deep_gemm_nvfp4(pgi: ProcessGroupInfo, cfg: Cfg):
             dist.barrier(); torch.cuda.synchronize(); a.record(); run(); b.record(); torch.cuda.synchronize(); samples.append(a.elapsed_time(b) * 1e3)
     us, lo, hi = median(samples), min(samples), max(samples); dist.barrier()
     if rank == 0:
-        header = "path,algo,comm_backend,compute_kernel,quant_timed,weight_dtype,input_dtype,act_compute_dtype,tokens_per_rank,gpus,num_experts,top_k,hidden,inter,e2e_us_p50,e2e_us_min,e2e_us_max,tok_s"
-        row = f"mega,mega,fused_symm_mega,deep_gemm_nvfp4_mega,no,nvfp4_block16,nvfp4,nvfp4_block16,{m},{world},{cfg.num_experts},{cfg.top_k},{cfg.hidden},{cfg.intermediate},{us:.1f},{lo:.1f},{hi:.1f},{m * world / (us * 1e-6):.1f}"
+        header = "path,algo,comm_backend,compute_kernel,activation,quant_timed,weight_dtype,input_dtype,act_compute_dtype,tokens_per_rank,gpus,num_experts,top_k,hidden,inter,e2e_us_p50,e2e_us_min,e2e_us_max,tok_s"
+        row = f"mega,mega,fused_symm_mega,deep_gemm_nvfp4_mega,{cfg.activation},no,nvfp4_block16,nvfp4,nvfp4_block16,{m},{world},{cfg.num_experts},{cfg.top_k},{cfg.hidden},{cfg.intermediate},{us:.1f},{lo:.1f},{hi:.1f},{m * world / (us * 1e-6):.1f}"
         print(f"BENCH_CSV,{row}", flush=True)
         if cfg.out_csv:
             new = not os.path.exists(cfg.out_csv) or os.path.getsize(cfg.out_csv) == 0
@@ -593,12 +632,12 @@ def _worker(pgi: ProcessGroupInfo, cfg: Cfg):
                 act_compute_dtype = "nvfp4_block16"
 
             header = (
-                "path,algo,comm_backend,compute_kernel,quant_timed,weight_dtype,"
+                "path,algo,comm_backend,compute_kernel,activation,quant_timed,weight_dtype,"
                 "input_dtype,act_compute_dtype,tokens_per_rank,gpus,num_experts,"
                 "top_k,hidden,inter,e2e_us_p50,e2e_us_min,e2e_us_max,tok_s"
             )
             row = (
-                f"mega,mega,{comm_backend},{compute_kernel},no,"
+                f"mega,mega,{comm_backend},{compute_kernel},{cfg.activation},no,"
                 f"{weight_dtype},bfloat16,{act_compute_dtype},"
                 f"{cfg.tokens_per_rank},{world},{cfg.num_experts},{cfg.top_k},"
                 f"{cfg.hidden},{cfg.intermediate},"
@@ -663,6 +702,7 @@ def _parse() -> Cfg:
     p.add_argument("--warmup", type=int, default=20)
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--gate-up-clamp", type=float, default=10.0)
+    p.add_argument("--activation", default="swiglu", choices=["swiglu", "swigluoai"])
     p.add_argument("--fast-math", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--mxfp8-kind",
@@ -682,6 +722,7 @@ def _parse() -> Cfg:
         warmup=a.warmup,
         iters=a.iters,
         gate_up_clamp=a.gate_up_clamp,
+        activation=a.activation,
         fast_math=a.fast_math,
         mxfp8_kind=a.mxfp8_kind,
         out_csv=a.out_csv,
@@ -692,6 +733,11 @@ def main():
     import importlib
 
     cfg = _parse()
+    if cfg.activation != "swiglu" and cfg.mega_backend.endswith("cutedsl"):
+        raise SystemExit(
+            f"--activation {cfg.activation} is not exposed by {cfg.mega_backend} "
+            "(Nvfp4CutedslMegaMoeConfig has no activation field); deep_gemm backends only"
+        )
 
     if cfg.mega_backend in ("mxfp8_cutedsl", "nvfp4_cutedsl"):
         importlib.import_module(

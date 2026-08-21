@@ -41,6 +41,7 @@ INTER="${INTER:-2048}"
 WARMUP="${WARMUP:-20}"
 ITERS="${ITERS:-50}"
 EXPERTS_LIST="${EXPERTS_LIST:-deepgemm trtllm}"   # local MoE compute variants to sweep
+MEGA_ACTIVATION="${MEGA_ACTIVATION:-swiglu}"
 MEGA_LIST="${MEGA_LIST:-deep_gemm_mega mxfp8_cutedsl nvfp4_cutedsl}"
 VLLM_MEGA="${VLLM_MEGA:-1}"                       # 1 = include vllm_mega subsection when running all
 EXCLUDE_QUANT="${EXCLUDE_QUANT:-1}"               # 1 = lift input act-quant out of timing (HT)
@@ -86,6 +87,7 @@ run_mega () {
     CUDA_VISIBLE_DEVICES="$DEVS" "$FI_PYTHON" "$HERE/bench_moe_ep_mega.py" \
         --world-size "$GPUS" \
         --mega-backend "$backend" \
+        --activation "$MEGA_ACTIVATION" \
         --tokens-per-rank "$TOKENS" \
         --num-experts "$NUM_EXPERTS" \
         --top-k "$TOPK" \
