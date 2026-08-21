@@ -14,7 +14,7 @@ Launch (4 GPUs, Blackwell sm_100+):
         --tokens-per-rank 8 --num-experts 256 --top-k 8 \\
         --hidden 7168 --intermediate 2048
 
-Backends: deep_gemm_mega | mxfp8_cutedsl | nvfp4_cutedsl
+Backends: deep_gemm_mega | deep_gemm_nvfp4_mega | mxfp8_cutedsl | nvfp4_cutedsl
 """
 
 from __future__ import annotations
@@ -25,11 +25,18 @@ import dataclasses
 import json
 import os
 import socket
+import sys
 import traceback
 from statistics import median
 
 import torch
 import torch.distributed as dist
+
+# The pip package does not yet expose DeepGEMM's NVFP4 MegaMoE helpers.  On
+# the B300 devboxes the checked-out source is authoritative for that backend.
+_DEEPGEMM_SOURCE = "/workspace/chunan/DeepGEMM"
+if os.path.isdir(_DEEPGEMM_SOURCE) and _DEEPGEMM_SOURCE not in sys.path:
+    sys.path.insert(0, _DEEPGEMM_SOURCE)
 
 from bench_common import make_mega_fp4_weights, make_problem, next_pow2
 
@@ -37,7 +44,7 @@ from bench_common import make_mega_fp4_weights, make_problem, next_pow2
 @dataclasses.dataclass
 class Cfg:
     world_size: int
-    mega_backend: str  # deep_gemm_mega | mxfp8_cutedsl | nvfp4_cutedsl
+    mega_backend: str  # deep_gemm_mega | deep_gemm_nvfp4_mega | mxfp8_cutedsl | nvfp4_cutedsl
     tokens_per_rank: int
     num_experts: int
     top_k: int
@@ -202,7 +209,7 @@ def _prestage_inputs(cfg, rank, world, device, problem):
     if cfg.mega_backend == "deep_gemm_mega":
         import deep_gemm
 
-        from flashinfer.moe_ep.backends.mega.kernel.deep_gemm_mega.staging import (
+        from flashinfer.moe_ep.backends.mega.kernel.sm100.fp8_fp4_bf16_deepgemm.staging import (
             stage_mega_moe_inputs,
         )
 
@@ -237,7 +244,7 @@ def _prestage_inputs(cfg, rank, world, device, problem):
         from flashinfer.moe_ep.kernel_src.cutedsl_megamoe import (
             get_symm_buffer_for_mxfp8_mega_moe,
         )
-        from flashinfer.moe_ep.backends.mega.kernel.mxfp8_cutedsl.staging import (
+        from flashinfer.moe_ep.backends.mega.kernel.sm100.mxfp8_mxfp8_bf16_cutedsl.staging import (
             stage_mega_moe_inputs,
         )
 
@@ -277,7 +284,7 @@ def _prestage_inputs(cfg, rank, world, device, problem):
             get_symm_buffer_for_mega_moe,
             make_dummy_epilogue_params,
         )
-        from flashinfer.moe_ep.backends.mega.kernel.nvfp4_cutedsl.staging import (
+        from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.staging import (
             stage_mega_moe_inputs,
         )
 
@@ -327,6 +334,73 @@ def _prestage_inputs(cfg, rank, world, device, problem):
 # --------------------------------------------------------------------------
 # Worker
 # --------------------------------------------------------------------------
+def _worker_deep_gemm_nvfp4(pgi: ProcessGroupInfo, cfg: Cfg):
+    """Direct DeepGEMM NVFP4xNVFP4 MegaMoE under the harness timing contract."""
+    import deep_gemm
+    from deep_gemm.utils import align, pack_ue4m3_to_int, per_token_cast_to_nvfp4
+
+    device, rank, world, m = pgi.device, pgi.rank, pgi.world_size, cfg.tokens_per_rank
+    max_m, num_local = max(64, next_pow2(m)), cfg.num_experts // world
+
+    def qweight(w):
+        q = torch.empty(*w.shape[:-1], w.shape[-1] // 2, dtype=torch.int8, device=device)
+        sf = torch.empty(*w.shape[:-1], w.shape[-1] // 16, dtype=torch.float32, device=device)
+        for e in range(w.shape[0]):
+            q[e], sf[e] = per_token_cast_to_nvfp4(w[e], gran_k=16)
+        return q, sf
+
+    def tma_sf(sf, n, k):
+        an = align(n, 4)
+        out = torch.empty_strided((sf.shape[0], n, k // 64), (an * (k // 64), 1, an), dtype=torch.int32, device=device)
+        out.copy_(pack_ue4m3_to_int(sf))
+        return out
+
+    problem = make_problem(rank, num_tokens=m, num_local_experts=num_local,
+                           num_experts=cfg.num_experts, top_k=cfg.top_k, hidden=cfg.hidden,
+                           intermediate=cfg.intermediate, device=device)
+    x_q, x_sf = per_token_cast_to_nvfp4(problem.hidden_states, gran_k=16)
+    w13_q, w13_sf = qweight(problem.w13_bf16)
+    w2_q, w2_sf = qweight(problem.w2_bf16)
+    l1 = (w13_q, tma_sf(w13_sf, 2 * cfg.intermediate, cfg.hidden))
+    l2 = (w2_q, tma_sf(w2_sf, cfg.hidden, cfg.intermediate))
+    l1, l2 = deep_gemm.transform_weights_for_mega_moe(l1, l2, mma_type="nvfp4xnvfp4", activation="swiglu")
+    buf = deep_gemm.get_symm_buffer_for_mega_moe(dist.group.WORLD, cfg.num_experts, max_m, cfg.top_k,
+                                                  cfg.hidden, cfg.intermediate, mma_type="nvfp4xnvfp4", activation="swiglu")
+    buf.x[:m].copy_(x_q.view(buf.x.dtype)); buf.x_sf[:m].copy_(pack_ue4m3_to_int(x_sf))
+    buf.topk_idx[:m].copy_(problem.topk_ids); buf.topk_weights[:m].copy_(problem.topk_weights)
+    y = torch.empty(m, cfg.hidden, dtype=torch.bfloat16, device=device)
+    def run():
+        deep_gemm.nvfp4_mega_moe(y, l1, l2, buf, activation="swiglu", activation_clamp=cfg.gate_up_clamp, fast_math=cfg.fast_math)
+        return y
+
+    timing_mode = os.environ.get("MEGA_TIMING", "e2e")
+    if timing_mode not in ("e2e", "e2e_pipelined", "kernel"):
+        raise ValueError(f"MEGA_TIMING must be e2e|e2e_pipelined|kernel, got {timing_mode!r}")
+    for _ in range(cfg.warmup): run()
+    torch.cuda.synchronize(); dist.barrier()
+    samples = []
+    if timing_mode in ("kernel", "e2e_pipelined"):
+        events = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(cfg.iters)]
+        for a, b in events:
+            _ = torch.randn(300 * 1024 * 1024 // 4, dtype=torch.float32, device=device); a.record(); run(); b.record()
+        torch.cuda.synchronize(); samples = [a.elapsed_time(b) * 1e3 for a, b in events]
+    else:
+        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        for _ in range(cfg.iters):
+            dist.barrier(); torch.cuda.synchronize(); a.record(); run(); b.record(); torch.cuda.synchronize(); samples.append(a.elapsed_time(b) * 1e3)
+    us, lo, hi = median(samples), min(samples), max(samples); dist.barrier()
+    if rank == 0:
+        header = "path,algo,comm_backend,compute_kernel,quant_timed,weight_dtype,input_dtype,act_compute_dtype,tokens_per_rank,gpus,num_experts,top_k,hidden,inter,e2e_us_p50,e2e_us_min,e2e_us_max,tok_s"
+        row = f"mega,mega,fused_symm_mega,deep_gemm_nvfp4_mega,no,nvfp4_block16,nvfp4,nvfp4_block16,{m},{world},{cfg.num_experts},{cfg.top_k},{cfg.hidden},{cfg.intermediate},{us:.1f},{lo:.1f},{hi:.1f},{m * world / (us * 1e-6):.1f}"
+        print(f"BENCH_CSV,{row}", flush=True)
+        if cfg.out_csv:
+            new = not os.path.exists(cfg.out_csv) or os.path.getsize(cfg.out_csv) == 0
+            with open(cfg.out_csv, "a") as f:
+                if new: f.write(header + "\n")
+                f.write(row + "\n")
+    buf.destroy()
+
+
 def _worker(pgi: ProcessGroupInfo, cfg: Cfg):
     from flashinfer.moe_ep import (
         BootstrapConfig,
@@ -342,6 +416,8 @@ def _worker(pgi: ProcessGroupInfo, cfg: Cfg):
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
     device = pgi.device
+    if cfg.mega_backend == "deep_gemm_nvfp4_mega":
+        return _worker_deep_gemm_nvfp4(pgi, cfg)
     bootstrap = BootstrapConfig(
         world_size=pgi.world_size, rank=pgi.rank, auto_bootstrap=False
     )
@@ -577,7 +653,7 @@ def _parse() -> Cfg:
     p.add_argument(
         "--mega-backend",
         required=True,
-        choices=["deep_gemm_mega", "mxfp8_cutedsl", "nvfp4_cutedsl"],
+        choices=["deep_gemm_mega", "deep_gemm_nvfp4_mega", "mxfp8_cutedsl", "nvfp4_cutedsl"],
     )
     p.add_argument("--tokens-per-rank", type=int, default=8)
     p.add_argument("--num-experts", type=int, default=256)
@@ -621,7 +697,7 @@ def main():
         importlib.import_module(
             "flashinfer.moe_ep.kernel_src.cutedsl_megamoe"
         )
-    if cfg.mega_backend == "deep_gemm_mega":
+    if cfg.mega_backend in ("deep_gemm_mega", "deep_gemm_nvfp4_mega"):
         import deep_gemm  # noqa: F401
 
     parallel_launch(cfg)
